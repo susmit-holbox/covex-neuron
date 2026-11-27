@@ -20,8 +20,9 @@ MODEL = "Qwen/Qwen3-Embedding-8B"
 # bucket must equal --max-num-batched-tokens (see the repo CLAUDE.md).
 TOKEN_BUCKETS = [128, 256, 512, 1024, 2048, 4096]
 
-# Prompt lengths to sweep: short query, sentence, passage, long document.
-PROMPT_LENGTHS = [32, 128, 512, 2048]
+# Prompt lengths to sweep: query, sentence, an off-bucket passage (300 -> 512
+# bucket, shows padding), passage, long document.
+PROMPT_LENGTHS = [32, 128, 300, 512, 2048]
 
 # Concurrency levels for the online sweep.
 CONCURRENCY = [1, 4, 16, 64]
