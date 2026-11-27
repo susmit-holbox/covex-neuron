@@ -10,7 +10,50 @@ Nothing here changes `vllm_neuron/`; the scripts only drive a stock server or
 | Throughput sweep | `bench_offline.py` | yes |
 | Latency vs concurrency | `bench_online.py` (+ `serve.sh`) | yes |
 | Device profile per shape | `profile_device.py` | yes |
-| Tables and plots | `summarize.py` | no |
+| Tables and charts | `summarize.py` | no |
+| All of the above | `run_all.sh` | yes |
 
 Every result file embeds `env_info.py` output (git commit, SDK versions,
 instance type), so only compare runs whose environments match.
+
+## On a laptop
+
+```bash
+python roofline.py --seq-len 512 --tp 8                 # per-op estimate
+python roofline.py --seq-len 32 --num-seqs 4            # 4 short prompts packed in one step
+python -m pytest tests -q                               # includes a fake-server sweep
+python summarize.py                                     # estimate-only report
+```
+
+## On a Trn2 instance (Neuron DLAMI, SDK 2.33)
+
+```bash
+source /opt/aws_neuronx_venv_pytorch_inference_vllm_*/bin/activate
+pip install --no-deps -e .           # this fork, from the repo root
+cd benchmarks/qwen3_embedding
+TAG=main TP=8 LNC=1 ./run_all.sh     # trn2.3xlarge: 1 chip, 8 cores at LNC=1
+```
+
+Outputs land in `results/` (JSON, `report.md`, PNGs), `profiles/<tag>/len<N>/`
+(`.ntff` for Neuron Explorer) and `logs/`.
+
+## Settings that matter
+
+- **One prefill per step on fork main** (`max_prefills_per_batch = 1` in
+  `vllm_neuron/vllm/core/scheduler.py`). Short prompts therefore run alone in
+  their bucket; `bench_online.py` reports measured padding from
+  `vllm_neuron:num_batched_tokens_padding`.
+- **Buckets** `[128, 256, 512, 1024, 2048]`, largest = `--max-num-batched-tokens`.
+- **Prefix caching off**: unique synthetic prompts gain nothing from it, and it
+  switches attention to the segmented path.
+- **Own compile cache per tag** (`VLLM_CACHE_ROOT`), so experiments never share NEFFs.
+- To compare a packing branch: `EXTRA_NEURON_CONFIG='"max_prefills_per_batch": 4,'`
+  for `serve.sh`, or `--max-prefills-per-batch 4` for `bench_offline.py`.
+
+## Caveats
+
+- `roofline.py` peaks are spec-sheet numbers per NeuronCore (Trn2: 667 TFLOPS
+  BF16, 2.9 TB/s per chip, 8 cores). Vector-engine and collective bandwidths are
+  rough guesses; read those rows as order-of-magnitude.
+- Synthetic prompts are random token ids. Speed depends on length, not content;
+  use MTEB for accuracy.
