@@ -5,7 +5,13 @@ Works with whatever is present: with no measurements it still writes the
 roofline estimate, so it can be checked on a laptop.
 
     python summarize.py                      # all results/*.json
-    python summarize.py --tp 8 --lnc 1       # roofline settings to compare against
+    python summarize.py --tag lnc2           # one experiment only
+    python summarize.py --tp 8 --lnc 2       # roofline settings to compare against
+
+If ``profiles/<tag>/len<N>/summary.json`` exists (``neuron-explorer view
+--output-format summary-json``, written by ``run_all.sh``), the report also
+splits each measured step into device compute, collectives and time spent
+outside the device.
 """
 
 from __future__ import annotations
@@ -24,7 +30,9 @@ import matplotlib.ticker  # noqa: E402
 from roofline import model_estimate  # noqa: E402
 from workloads import PROMPT_LENGTHS, QWEN3_EMBEDDING_8B, bucket_for  # noqa: E402
 
-RESULTS = Path(__file__).resolve().parent / "results"
+HERE = Path(__file__).resolve().parent
+RESULTS = HERE / "results"
+PROFILES = HERE / "profiles"
 
 # Validated categorical palette (dataviz skill reference, light mode), fixed order.
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"]
@@ -73,8 +81,70 @@ def _label_end(ax, x, y, text):
                 color=INK, fontsize=9)
 
 
-def load(kind: str) -> list[dict]:
-    return [json.loads(p.read_text()) for p in sorted(RESULTS.glob(f"{kind}_*.json"))]
+def load(kind: str, tag: str | None = None) -> list[dict]:
+    runs = [json.loads(p.read_text()) for p in sorted(RESULTS.glob(f"{kind}_*.json"))]
+    return [r for r in runs if tag is None or r.get("tag") == tag]
+
+
+def step_breakdown(tag: str, offline: list[dict]) -> list[dict]:
+    """Split each measured step using the device profile of the same length.
+
+    wall    = offline ms per prompt (one prompt per step on fork main)
+    device  = NEFF execution time on the profiled core, per request
+    cc      = collective ops inside that execution
+    outside = wall - device: host scheduling, launch, input/output copies, syncs
+    """
+    wall = {r["prompt_len"]: r["ms_per_prompt"] for run in offline for r in run["rows"]}
+    rows = []
+    for d in sorted((PROFILES / tag).glob("len*"), key=lambda p: int(p.name[3:])):
+        summ, cap = d / "summary.json", d / "capture.json"
+        n = int(d.name[3:])
+        if not summ.exists() or n not in wall:
+            continue
+        s = next(iter(json.loads(summ.read_text()).values()))
+        reqs = json.loads(cap.read_text())["requests"] if cap.exists() else 4
+        device = s["total_exec_time"] * 1e3 / reqs
+        cc = s["cc_op_time"] * 1e3 / reqs
+        rows.append({
+            "prompt_len": n, "wall_ms": wall[n], "device_ms": device, "cc_ms": cc,
+            "compute_ms": device - cc, "outside_ms": max(0.0, wall[n] - device),
+            "tensor_active_ms": s["tensor_engine_active_time"] * 1e3 / reqs,
+            "dma_active_ms": s["dma_active_time"] * 1e3 / reqs,
+            "mfu": s["mfu_estimated_percent"],
+        })
+    return rows
+
+
+BREAKDOWN_PARTS = [
+    ("compute_ms", "Device: compute + data movement"),
+    ("cc_ms", "Device: collectives"),
+    ("outside_ms", "Outside the device (host, launch, sync)"),
+]
+
+
+def chart_breakdown(rows: list[dict], tag: str, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(7.5, 3.6), dpi=150)
+    labels = [f"{r['prompt_len']} tok" for r in rows]
+    left = [0.0] * len(rows)
+    for i, (key, name) in enumerate(BREAKDOWN_PARTS):
+        vals = [r[key] for r in rows]
+        ax.barh(labels, vals, left=left, color=SERIES[i], edgecolor="white", linewidth=2,
+                height=0.6, label=name)
+        for j, v in enumerate(vals):
+            if v / rows[j]["wall_ms"] >= 0.12:
+                ax.text(left[j] + v / 2, j, f"{v:.1f}", ha="center", va="center",
+                        color=ON_FILL.get(SERIES[i], INK), fontsize=8)
+        left = [a + b for a, b in zip(left, vals)]
+    for j, r in enumerate(rows):
+        ax.text(left[j], j, f"  {r['wall_ms']:.1f} ms", va="center", color=INK, fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlim(0, max(left) * 1.15)
+    _style(ax, f"Where one measured step goes ({tag})", "ms per step (one prompt per step)", "")
+    ax.legend(frameon=False, fontsize=8, ncol=2, loc="upper center",
+              bbox_to_anchor=(0.5, -0.2), labelcolor=INK)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
 
 
 def roofline_rows(tp: int, lnc: int, lengths: list[int]) -> list[dict]:
@@ -126,12 +196,16 @@ def chart_latency(online, path: Path) -> bool:
     for r in run["rows"]:
         by_len[r["prompt_len"]].append(r)
     fig, ax = plt.subplots(figsize=(7.5, 4.2), dpi=150)
+    labelled: list[float] = []
     for i, (n, rows) in enumerate(sorted(by_len.items())):
         rows.sort(key=lambda r: r["concurrency"])
         x = [r["concurrency"] for r in rows]
         y = [r["latency_ms"]["p50"] for r in rows]
         ax.plot(x, y, color=SERIES[i], linewidth=2, marker="o", markersize=5, label=f"{n} tok")
-        _label_end(ax, x[-1], y[-1], f"{n} tok")
+        # Lines that end on top of each other keep only the legend, not a clashing label.
+        if all(abs(y[-1] - v) / v > 0.15 for v in labelled):
+            _label_end(ax, x[-1], y[-1], f"{n} tok")
+            labelled.append(y[-1])
     ax.set_xscale("log", base=2)
     ax.set_yscale("log")
     xs = sorted({r["concurrency"] for r in run["rows"]})
@@ -209,22 +283,31 @@ def _md_table(header: list[str], rows: list[list]) -> str:
 
 
 def main() -> None:
+    global RESULTS, PROFILES
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--tp", type=int, default=8)
-    p.add_argument("--lnc", type=int, default=1)
+    p.add_argument("--lnc", type=int, default=2)
     p.add_argument("--lengths", type=int, nargs="+", default=PROMPT_LENGTHS)
+    p.add_argument("--tag", help="only use runs with this tag (default: all)")
+    p.add_argument("--results-dir", type=Path, default=RESULTS)
+    p.add_argument("--profiles-dir", type=Path, default=PROFILES)
     a = p.parse_args()
+    RESULTS, PROFILES = a.results_dir, a.profiles_dir
 
     RESULTS.mkdir(exist_ok=True)
-    offline, online = load("offline"), load("online")
+    offline, online = load("offline", a.tag), load("online", a.tag)
     roof = roofline_rows(a.tp, a.lnc, a.lengths)
+    breakdown = step_breakdown(a.tag, offline) if a.tag else []
 
     chart_throughput(roof, offline, RESULTS / "throughput.png")
     has_latency = chart_latency(online, RESULTS / "latency.png")
     chart_op_share(roof, RESULTS / "op_share.png")
     chart_padding(roof, online, RESULTS / "padding.png")
+    if breakdown:
+        chart_breakdown(breakdown, a.tag, RESULTS / "step_breakdown.png")
 
-    md = [f"# Qwen3-Embedding-8B prefill report (TP={a.tp}, LNC={a.lnc})", ""]
+    title = f"TP={a.tp}, LNC={a.lnc}" + (f", tag {a.tag}" if a.tag else "")
+    md = [f"# Qwen3-Embedding-8B prefill report ({title})", ""]
     md += ["## Throughput", "", "![throughput](throughput.png)", ""]
     rows = []
     for r in roof:
@@ -248,6 +331,18 @@ def main() -> None:
               f"{r['latency_ms']['p50']:.1f}", f"{r['latency_ms']['p99']:.1f}",
               f"{r['prompts_per_step']:.2f}", f"{r['padding_waste']:.0%}"]
              for r in online[-1]["rows"]]), ""]
+    if breakdown:
+        md += ["## Where a measured step goes (device profile)", "",
+               "![step breakdown](step_breakdown.png)", ""]
+        md += [_md_table(
+            ["prompt tok", "bucket", "step ms", "device ms", "collectives ms",
+             "outside device ms", "TensorEngine busy ms", "MFU"],
+            [[r["prompt_len"], bucket_for(r["prompt_len"]), f"{r['wall_ms']:.1f}",
+              f"{r['device_ms']:.1f}", f"{r['cc_ms']:.1f}",
+              f"{r['outside_ms']:.1f} ({r['outside_ms'] / r['wall_ms']:.0%})",
+              f"{r['tensor_active_ms']:.1f}", f"{r['mfu']:.1%}"] for r in breakdown]), ""]
+        md += ["Device numbers come from one profiled core (neuron-explorer summary), "
+               "divided by the requests in the capture. Collectives can overlap compute.", ""]
     md += ["## Where time should go (estimate)", "", "![op share](op_share.png)", ""]
     md += [_md_table(["prompt tok"] + list(OP_GROUPS),
                      [[r["prompt_len"]] + [f"{v:.0%}" for v in group_shares(r["main"]).values()]
