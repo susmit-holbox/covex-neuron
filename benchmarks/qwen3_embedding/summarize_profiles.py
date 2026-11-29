@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device-time summary per capture, summed over every graph that ran.
+"""Device-time summary per capture, over every graph that ran.
 
 A packed run executes a different graph (NEFF) per prompts-per-step value, so
-one capture can hold several NEFFs. For each ``profiles/<tag>/len<N>/`` this runs
-``neuron-explorer`` once per non-barrier NEFF and writes ``summary.json`` with
-the sums (the format ``summarize.py`` and ``compare.py`` read), keeping each
-NEFF's own summary as ``summary_<neff>.json``.
+one capture can hold several NEFFs, and ``neuron-explorer view -n <neff> -s
+<ntff>`` then fails with "NEFF/NTFF mismatch". Session-directory mode
+(``view -d <capture>``) matches the NEFFs itself, so this runs it once per
+``profiles/<tag>/len<N>/`` and writes ``summary.json`` (the format
+``summarize.py`` and ``compare.py`` read). Several device sessions in one
+capture are summed.
 
     python summarize_profiles.py                    # every tag under profiles/
     python summarize_profiles.py --tags fix-tp8-b4
@@ -31,37 +33,32 @@ def combine(parts: list[dict]) -> dict:
         sum(p.get("mfu_estimated_percent", 0.0) * p.get("total_exec_time", 0.0) for p in parts)
         / total if total else 0.0
     )
-    out["neffs"] = len(parts)
+    out["sessions"] = len(parts)
     return out
 
 
-def explorer_summary(neff: Path, ntff: Path) -> dict | None:
-    cmd = ["neuron-explorer", "view", "-n", str(neff), "-s", str(ntff),
+def explorer_sessions(capture: Path) -> list[dict]:
+    """Device-profile summaries of one capture directory (one per device session)."""
+    cmd = ["neuron-explorer", "view", "-d", str(capture),
            "--output-format", "summary-json", "--ignore-system-profile"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        return None
+        return []
     try:
-        return next(iter(json.loads(r.stdout).values()))
-    except (json.JSONDecodeError, StopIteration):
-        return None
+        return [v for k, v in json.loads(r.stdout).items() if k.startswith("device_profile")]
+    except json.JSONDecodeError:
+        return []
 
 
 def summarize_capture(d: Path) -> str:
-    ntffs = sorted(d.rglob("*.ntff"))
-    neffs = [p for p in sorted((d / "neffs").rglob("*.neff")) if not p.name.startswith("barrier")]
-    if not ntffs or not neffs:
-        return f"{d}: no ntff/neff"
-    parts = []
-    for neff in neffs:
-        s = explorer_summary(neff, ntffs[0])
-        if s and s.get("total_exec_time"):
-            (d / f"summary_{neff.stem}.json").write_text(json.dumps(s, indent=2))
-            parts.append(s)
+    if not any(d.rglob("*.ntff")):
+        return f"{d}: no ntff"
+    parts = [s for s in explorer_sessions(d) if s.get("total_exec_time")]
     if not parts:
         return f"{d}: neuron-explorer gave no summary"
-    (d / "summary.json").write_text(json.dumps({"all_neffs": combine(parts)}, indent=2))
-    return f"{d}: {len(parts)} graph(s), {combine(parts)['total_exec_time'] * 1e3:.1f} ms on device"
+    total = combine(parts)
+    (d / "summary.json").write_text(json.dumps({"all_sessions": total}, indent=2))
+    return f"{d}: {len(parts)} session(s), {total['total_exec_time'] * 1e3:.1f} ms on device"
 
 
 def main() -> None:

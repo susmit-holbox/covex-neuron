@@ -12,7 +12,7 @@ import summarize_profiles as sp  # noqa: E402
 
 
 def test_combine_sums_times_and_weights_mfu():
-    # A 1-prompt step graph (10 ms, MFU 2%) and a 3-prompt step graph (30 ms, MFU 6%).
+    # Two device sessions: 10 ms at MFU 2% and 30 ms at MFU 6%.
     parts = [
         {"total_exec_time": 0.010, "cc_op_time": 0.003, "mfu_estimated_percent": 2.0},
         {"total_exec_time": 0.030, "cc_op_time": 0.009, "mfu_estimated_percent": 6.0},
@@ -21,4 +21,4 @@ def test_combine_sums_times_and_weights_mfu():
     assert out["total_exec_time"] == pytest.approx(0.040)
     assert out["cc_op_time"] == pytest.approx(0.012)
     assert out["mfu_estimated_percent"] == pytest.approx(5.0)
-    assert out["neffs"] == 2
+    assert out["sessions"] == 2
