@@ -104,7 +104,10 @@ from vllm_neuron.utils.bucket_utils import (
     pick_kv_segment_size,
     segmented_prefill_supports_q_len,
 )
-from vllm_neuron.utils.packed_prefill import packed_attention_bounds
+from vllm_neuron.utils.packed_prefill import (
+    packed_attention_bounds,
+    packed_pooling_indices,
+)
 from vllm_neuron.utils.spec_decode_utils import (
     extract_next_token_ids,
     replicate_per_seq_rows,
@@ -851,6 +854,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # embedding. Derive the mode from the resolved runner_type.
         self.is_pooling_model = model_config.runner_type == "pooling"
         self._pooling_num_scheduled_tokens_per_seq: np.ndarray | None = None
+        # Padded per-request counts of the same step, for packed prefill pooling.
+        self._pooling_padded_tokens_per_seq: np.ndarray | None = None
         self.uses_mrope = model_config.uses_mrope
         self.uses_xdrope_dim = model_config.uses_xdrope_dim
 
@@ -4092,6 +4097,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # _pool() (called from sample_tokens) needs them to build the pooling
         # cursor's gather indices over the flattened [T, H] buffer.
         self._pooling_num_scheduled_tokens_per_seq = actual_num_tokens
+        self._pooling_padded_tokens_per_seq = num_scheduled_tokens_padded
 
         # The two `.tolist()` calls are arguments, so lazy %-formatting does not skip
         # them. Both lists get built on every step while debug logging is off. Test the
@@ -10324,6 +10330,23 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         pooling_metadata.build_pooling_cursor(
             num_scheduled_tokens_np, seq_lens_cpu, device=hidden_states.device
         )
+        if (
+            self.max_prefills_per_batch > 1
+            and self._pooling_padded_tokens_per_seq is not None
+        ):
+            # Packed prefill: the cursor above assumes prompts sit back to back,
+            # but each prompt's padding follows it. Index the padded layout so
+            # the result does not depend on which prompt got the padding.
+            first, last = packed_pooling_indices(
+                self._pooling_padded_tokens_per_seq, num_scheduled_tokens_np
+            )
+            cursor = pooling_metadata.pooling_cursor
+            cursor.first_token_indices_gpu = torch.from_numpy(first).to(
+                hidden_states.device
+            )
+            cursor.last_token_indices_gpu = torch.from_numpy(last).to(
+                hidden_states.device
+            )
 
         model = cast(VllmModelForPooling, self.get_model())
         raw_pooler_output = model.pooler(
