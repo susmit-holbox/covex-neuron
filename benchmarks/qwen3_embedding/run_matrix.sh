@@ -90,15 +90,8 @@ run_serve() {
   python profile_device.py --profile-dir "profiles/$tag" --batch "$b" \
     >"logs/profile_$tag.log" 2>&1 || log "profile $tag FAILED"
   stop_server "$pid"
-  for d in "profiles/$tag"/len*; do
-    [ -d "$d" ] || continue
-    local neff ntff
-    neff=$(find "$d/neffs" -name '*.neff' ! -name 'barrier*' 2>/dev/null | head -1)
-    ntff=$(find "$d" -name '*.ntff' | head -1)
-    [ -n "$neff" ] && [ -n "$ntff" ] || continue
-    neuron-explorer view -n "$neff" -s "$ntff" --output-format summary-json \
-      --ignore-system-profile >"$d/summary.json" 2>/dev/null || rm -f "$d/summary.json"
-  done
+  # A packed capture runs one graph per prompts-per-step value: sum them all.
+  python summarize_profiles.py --tags "$tag" >"logs/summaries_$tag.log" 2>&1
   log "serve $tag done"
 }
 
