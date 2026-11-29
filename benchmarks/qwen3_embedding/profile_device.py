@@ -6,6 +6,10 @@ Needs a server started with ``PROFILE=1 ./serve.sh`` (mounts /start_profile and
 warm up, start profiling, send a few requests one at a time, stop profiling,
 then move the files the runtime wrote into ``<profile-dir>/len<N>/``.
 
+``--batch B`` puts B prompts in each request so a packing branch can run them
+in one step; ``capture.json`` records the prompt count, so per-prompt device
+time is ``total_exec_time / prompts``.
+
     PROFILE=1 TAG=main ./serve.sh &
     python profile_device.py --profile-dir profiles/main --lengths 32 512 2048
     neuron-explorer view -d profiles/main/len512     # inspect one shape
@@ -30,23 +34,30 @@ def _post(base: str, path: str, **kw) -> requests.Response:
     return r
 
 
-def _embed(base: str, model: str, tokens: list[int]) -> float:
+def _embed(base: str, model: str, prompts: list[list[int]]) -> float:
     t0 = time.perf_counter()
-    _post(base, "/v1/embeddings", json={"model": model, "input": [tokens]})
+    _post(base, "/v1/embeddings", json={"model": model, "input": prompts})
     return time.perf_counter() - t0
+
+
+def batches(prompts: list[list[int]], size: int) -> list[list[list[int]]]:
+    """Split prompts into requests of ``size`` prompts each (last may be short)."""
+    return [prompts[i : i + size] for i in range(0, len(prompts), size)]
 
 
 def _snapshot(root: Path) -> set[Path]:
     return {p for p in root.iterdir()} if root.exists() else set()
 
 
-def capture(base: str, model: str, root: Path, length: int, n: int, warmup: int) -> dict:
-    for tokens in make_token_prompts(warmup, length, seed=1):
-        _embed(base, model, tokens)
+def capture(
+    base: str, model: str, root: Path, length: int, n: int, warmup: int, batch: int = 1
+) -> dict:
+    for group in batches(make_token_prompts(warmup, length, seed=1), batch):
+        _embed(base, model, group)
 
     before = _snapshot(root)
     _post(base, "/start_profile")
-    lat = [_embed(base, model, t) for t in make_token_prompts(n, length, seed=0)]
+    lat = [_embed(base, model, g) for g in batches(make_token_prompts(n, length, seed=0), batch)]
     _post(base, "/stop_profile")
     time.sleep(2)  # let the runtime finish writing
 
@@ -61,7 +72,8 @@ def capture(base: str, model: str, root: Path, length: int, n: int, warmup: int)
     info = {
         "prompt_len": length,
         "bucket": bucket_for(length),
-        "requests": n,
+        "requests": n,  # prompts, not HTTP requests: step_breakdown divides by this
+        "prompts_per_request": batch,
         "latency_ms": [x * 1e3 for x in lat],
         "files": moved,
     }
@@ -75,15 +87,17 @@ def main() -> None:
     p.add_argument("--model", default=MODEL)
     p.add_argument("--profile-dir", required=True, help="same as the server's PROFILE_DIR")
     p.add_argument("--lengths", type=int, nargs="+", default=PROMPT_LENGTHS)
-    p.add_argument("--requests", type=int, default=4)
+    p.add_argument("--requests", type=int, default=0, help="prompts profiled (0 = max(4, batch))")
+    p.add_argument("--batch", type=int, default=1, help="prompts per request")
     p.add_argument("--warmup", type=int, default=4)
     a = p.parse_args()
+    n = a.requests or max(4, a.batch)
 
     root = Path(a.profile_dir)
     for length in a.lengths:
-        info = capture(a.base_url, a.model, root, length, a.requests, a.warmup)
+        info = capture(a.base_url, a.model, root, length, n, a.warmup, a.batch)
         mean = sum(info["latency_ms"]) / len(info["latency_ms"])
-        print(f"len={length:5d} bucket={info['bucket']:5d}  {mean:7.1f} ms/req  files={info['files']}")
+        print(f"len={length:5d} batch={a.batch}  {mean:7.1f} ms/request  files={info['files']}")
 
 
 if __name__ == "__main__":
