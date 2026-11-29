@@ -58,11 +58,17 @@ def config_of(run: dict) -> Config:
 
 
 def chip_only_tps(profiles: Path, tag: str, length: int) -> float | None:
-    """Prompt tokens per second of device busy time, from the profile of one length."""
+    """Prompt tokens per second of device busy time, from the profile of one length.
+
+    A summary marked ``"truncated": true`` (the profiler dropped traces, so device
+    time is undercounted) gives no number.
+    """
     d = profiles / tag / f"len{length}"
     if not (d / "summary.json").exists():
         return None
     summary = next(iter(json.loads((d / "summary.json").read_text()).values()))
+    if summary.get("truncated"):
+        return None
     cap = d / "capture.json"
     prompts = json.loads(cap.read_text())["requests"] if cap.exists() else 4
     return length * prompts / summary["total_exec_time"]

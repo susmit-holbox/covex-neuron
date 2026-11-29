@@ -58,3 +58,10 @@ def test_report_flags_embedding_mismatch(tmp_path):
     compare.add_speedup(rows, "main")
     md = compare.report(rows, compare.emb_checks(results), "main")
     assert "| susmit-tp8-b4 | main-tp8-b1 | 0.910000 | **MISMATCH** |" in md
+
+
+def test_truncated_capture_gives_no_chip_only(tmp_path):
+    d = tmp_path / "t" / "len2048"
+    d.mkdir(parents=True)
+    (d / "summary.json").write_text(json.dumps({"x": {"total_exec_time": 0.7, "truncated": True}}))
+    assert compare.chip_only_tps(tmp_path, "t", 2048) is None
