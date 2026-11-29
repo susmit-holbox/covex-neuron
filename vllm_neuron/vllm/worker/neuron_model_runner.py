@@ -5739,6 +5739,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     attn_metadata_i["packed_bound_min"],
                     attn_metadata_i["packed_bound_max"],
                 ) = packed_bounds
+                # Warmup traces a packed prefill with equal rows (tokens // rows).
+                # Report that value so the compiled graph's guard on this int
+                # holds whatever the real split; on a prefill step the models
+                # only compare it with decode_token_threshold.
+                attn_metadata_i["max_query_len"] = total_num_scheduled_tokens // len(
+                    padded_tokens_per_req
+                )
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
