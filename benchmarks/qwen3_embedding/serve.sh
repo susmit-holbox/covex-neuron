@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Start a Qwen3-Embedding-8B server for bench_online.py / profile_device.py.
 #
-#   TP=8 LNC=1 ./serve.sh                 # plain server
-#   PROFILE=1 TP=8 LNC=1 ./serve.sh       # + /start_profile and /stop_profile
+#   TP=8 LNC=2 ./serve.sh                 # plain server
+#   PROFILE=1 TP=8 LNC=2 ./serve.sh       # + /start_profile and /stop_profile
 #   EXTRA_NEURON_CONFIG='"max_prefills_per_batch": 4,' ./serve.sh   # packing branches
 #
 # Each TAG gets its own compile cache so experiments never share NEFFs
@@ -11,7 +11,7 @@ set -euo pipefail
 
 MODEL=${MODEL:-Qwen/Qwen3-Embedding-8B}
 TP=${TP:-8}
-LNC=${LNC:-1}
+LNC=${LNC:-2}
 MAX_TOKENS=${MAX_TOKENS:-2048}
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-4}
 PORT=${PORT:-8000}

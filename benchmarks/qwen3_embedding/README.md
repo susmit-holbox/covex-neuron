@@ -31,7 +31,7 @@ python summarize.py                                     # estimate-only report
 source /opt/aws_neuronx_venv_pytorch_inference_vllm_*/bin/activate
 pip install --no-deps -e .           # this fork, from the repo root
 cd benchmarks/qwen3_embedding
-TAG=main TP=8 LNC=1 ./run_all.sh     # trn2.3xlarge: 1 chip, 8 cores at LNC=1
+TAG=main TP=8 LNC=2 ./run_all.sh     # 2 chips (16 cores) at LNC=2; Qwen3 kernels need LNC=2
 ```
 
 Outputs land in `results/` (JSON, `report.md`, PNGs), `profiles/<tag>/len<N>/`
@@ -57,3 +57,8 @@ Outputs land in `results/` (JSON, `report.md`, PNGs), `profiles/<tag>/len<N>/`
   rough guesses; read those rows as order-of-magnitude.
 - Synthetic prompts are random token ids. Speed depends on length, not content;
   use MTEB for accuracy.
+- **LNC=2 only for Qwen3 on fork main.** The QKV kernel launch is hard-coded to
+  a grid of 2 (`vllm_neuron/functional/attention/qkv.py`, `wrapped_kernel[2]`),
+  so LNC=1 fails to compile with `NCC_EVRF066`.
+- **No EFA needed.** `NEURON_SKIP_EFA_AFFINITY=1` is set by default, because a
+  single-instance run launched without an EFA interface otherwise refuses to start.

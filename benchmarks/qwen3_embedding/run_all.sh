@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Full sweep on one Trainium instance: offline -> online -> profiles -> report.
 #
-#   TAG=main TP=8 LNC=1 ./run_all.sh
+#   TAG=main TP=8 LNC=2 ./run_all.sh
 #
 # All three phases share one compile cache (same TAG, same buckets), so only the
 # first one pays for compilation.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-export TAG=${TAG:-main} TP=${TP:-8} LNC=${LNC:-1} MAX_TOKENS=${MAX_TOKENS:-2048}
+export TAG=${TAG:-main} TP=${TP:-8} LNC=${LNC:-2} MAX_TOKENS=${MAX_TOKENS:-2048}
 export NEURON_LOGICAL_NC_CONFIG=$LNC
 export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$HOME/.cache/vllm-exp/$TAG}
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0   # DLAMI ships torch-neuronx; see setup guide
