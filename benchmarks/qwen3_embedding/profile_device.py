@@ -6,9 +6,10 @@ Needs a server started with ``PROFILE=1 ./serve.sh`` (mounts /start_profile and
 warm up, start profiling, send a few requests one at a time, stop profiling,
 then move the files the runtime wrote into ``<profile-dir>/len<N>/``.
 
-``--batch B`` puts B prompts in each request so a packing branch can run them
-in one step; ``capture.json`` records the prompt count, so per-prompt device
-time is ``total_exec_time / prompts``.
+``--batch B`` (packing branches) sends ``4 x B`` prompts at once as separate
+requests, so the queue stays full and most profiled steps hold B prompts (the
+first step only gets what has arrived). ``capture.json`` records the prompt
+count, so per-prompt device time is (device time of all graphs) / prompts.
 
     PROFILE=1 TAG=main ./serve.sh &
     python profile_device.py --profile-dir profiles/main --lengths 32 512 2048
@@ -21,6 +22,7 @@ import argparse
 import json
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -45,6 +47,14 @@ def batches(prompts: list[list[int]], size: int) -> list[list[list[int]]]:
     return [prompts[i : i + size] for i in range(0, len(prompts), size)]
 
 
+def send(base: str, model: str, prompts: list[list[int]], batch: int) -> list[float]:
+    """One prompt per request: in order for batch 1, all at once for packing."""
+    if batch <= 1:
+        return [_embed(base, model, [t]) for t in prompts]
+    with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+        return list(pool.map(lambda t: _embed(base, model, [t]), prompts))
+
+
 def _snapshot(root: Path) -> set[Path]:
     return {p for p in root.iterdir()} if root.exists() else set()
 
@@ -52,12 +62,11 @@ def _snapshot(root: Path) -> set[Path]:
 def capture(
     base: str, model: str, root: Path, length: int, n: int, warmup: int, batch: int = 1
 ) -> dict:
-    for group in batches(make_token_prompts(warmup, length, seed=1), batch):
-        _embed(base, model, group)
+    send(base, model, make_token_prompts(max(warmup, batch), length, seed=1), batch)
 
     before = _snapshot(root)
     _post(base, "/start_profile")
-    lat = [_embed(base, model, g) for g in batches(make_token_prompts(n, length, seed=0), batch)]
+    lat = send(base, model, make_token_prompts(n, length, seed=0), batch)
     _post(base, "/stop_profile")
     time.sleep(2)  # let the runtime finish writing
 
@@ -72,8 +81,8 @@ def capture(
     info = {
         "prompt_len": length,
         "bucket": bucket_for(length),
-        "requests": n,  # prompts, not HTTP requests: step_breakdown divides by this
-        "prompts_per_request": batch,
+        "requests": n,  # prompts profiled: step_breakdown divides by this
+        "max_prompts_per_step": batch,
         "latency_ms": [x * 1e3 for x in lat],
         "files": moved,
     }
@@ -87,17 +96,18 @@ def main() -> None:
     p.add_argument("--model", default=MODEL)
     p.add_argument("--profile-dir", required=True, help="same as the server's PROFILE_DIR")
     p.add_argument("--lengths", type=int, nargs="+", default=PROMPT_LENGTHS)
-    p.add_argument("--requests", type=int, default=0, help="prompts profiled (0 = max(4, batch))")
-    p.add_argument("--batch", type=int, default=1, help="prompts per request")
+    p.add_argument("--requests", type=int, default=0, help="prompts profiled (0 = 4 x batch)")
+    p.add_argument("--batch", type=int, default=1, help="prompts packed per step (server setting)")
     p.add_argument("--warmup", type=int, default=4)
     a = p.parse_args()
-    n = a.requests or max(4, a.batch)
+    n = a.requests or 4 * max(1, a.batch)
 
     root = Path(a.profile_dir)
     for length in a.lengths:
         info = capture(a.base_url, a.model, root, length, n, a.warmup, a.batch)
         mean = sum(info["latency_ms"]) / len(info["latency_ms"])
-        print(f"len={length:5d} batch={a.batch}  {mean:7.1f} ms/request  files={info['files']}")
+        print(f"len={length:5d} batch={a.batch} n={n}  {mean:7.1f} ms/request"
+              f"  files={info['files']}")
 
 
 if __name__ == "__main__":
