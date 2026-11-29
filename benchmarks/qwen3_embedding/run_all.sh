@@ -40,5 +40,14 @@ wait_ready
 python profile_device.py --profile-dir "profiles/$TAG" 2>&1 | tee "logs/profile_$TAG.log"
 stop_server $PID
 
+# One summary per length for the report (device time, collectives, engine busy, MFU).
+for d in "profiles/$TAG"/len*; do
+  neff=$(find "$d/neffs" -name '*.neff' ! -name 'barrier*' 2>/dev/null | head -1)
+  ntff=$(find "$d" -name '*.ntff' | head -1)
+  [ -n "$neff" ] && [ -n "$ntff" ] || continue
+  neuron-explorer view -n "$neff" -s "$ntff" --output-format summary-json \
+    --ignore-system-profile >"$d/summary.json" 2>/dev/null || rm -f "$d/summary.json"
+done
+
 echo "== 4/4 report"
-python summarize.py --tp "$TP" --lnc "$LNC"
+python summarize.py --tp "$TP" --lnc "$LNC" --tag "$TAG"
