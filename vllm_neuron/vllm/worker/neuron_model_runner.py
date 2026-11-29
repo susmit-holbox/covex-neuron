@@ -104,6 +104,7 @@ from vllm_neuron.utils.bucket_utils import (
     pick_kv_segment_size,
     segmented_prefill_supports_q_len,
 )
+from vllm_neuron.utils.packed_prefill import packed_attention_bounds
 from vllm_neuron.utils.spec_decode_utils import (
     extract_next_token_ids,
     replicate_per_seq_rows,
@@ -4247,6 +4248,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             max_num_draft_tokens,
             cached_seq_len,
             max_decode_ctx_len=max_decode_ctx_len,
+            padded_tokens_per_req=num_scheduled_tokens_padded,
         )
 
         # Spec decoding
@@ -5499,6 +5501,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         ctx_for_blocks = ctx_bucket if ctx_bucket is not None else self.max_model_len
         return (ctx_for_blocks + dcp_block_size - 1) // dcp_block_size
 
+    @staticmethod
+    def _packed_bounds_tensors(
+        padded_tokens_per_req, total_tokens: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-token [start, end) of each packed prompt, as int32 device tensors."""
+        bound_min, bound_max = packed_attention_bounds(
+            padded_tokens_per_req, total_tokens
+        )
+        return (
+            torch.from_numpy(bound_min).to(device),
+            torch.from_numpy(bound_max).to(device),
+        )
+
     def _build_attention_metadata(
         self,
         padded_num_reqs: int,
@@ -5507,6 +5522,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         max_num_draft_tokens: int,
         cached_seq_len: int = 0,
         max_decode_ctx_len: int = 0,
+        padded_tokens_per_req: np.ndarray | None = None,
     ) -> AttentionMetadata | None:
         """
         Build attention metadata for KV cache and attention computation.
@@ -5521,6 +5537,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 slots (already MAX-reduced via `_get_dp_padding`). Drives the
                 `decode_context_length_buckets` pick for non-SWA decode
                 groups; ignored when bucketing is unset or the group is SWA.
+            padded_tokens_per_req: Tokens each request occupies in the step,
+                padding included. With multi-prefill packing on
+                (max_prefills_per_batch > 1), prefill steps get per-prompt
+                attention bounds from it so packed prompts stay independent.
 
         Returns:
             AttentionMetadata object or None for simplified cases
@@ -5528,6 +5548,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         attn_metadata = {}
         decode_token_threshold = 1 + max_num_draft_tokens
         is_decode = max_query_len <= decode_token_threshold
+        packed_bounds = None
+        if (
+            padded_tokens_per_req is not None
+            and not is_decode
+            and self.max_prefills_per_batch > 1
+        ):
+            packed_bounds = self._packed_bounds_tensors(
+                padded_tokens_per_req, total_num_scheduled_tokens, self.device
+            )
 
         for kv_cache_group_id, kv_cache_group_spec in enumerate(
             self.kv_cache_config.kv_cache_groups
@@ -5699,6 +5728,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 attn_metadata_i["raw_block_table_tensor"] = raw_blk_table_tensor
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
+            if packed_bounds is not None and not kv_segment_size:
+                (
+                    attn_metadata_i["packed_bound_min"],
+                    attn_metadata_i["packed_bound_max"],
+                ) = packed_bounds
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
@@ -5754,6 +5788,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             decode_token_threshold = 1 + num_spec_tokens
 
         is_prefill = (num_tokens // num_reqs) > decode_token_threshold
+        packed_bounds = None
+        if is_prefill and self.max_prefills_per_batch > 1:
+            # Same keys and shapes as a runtime packed prefill: one span per row.
+            packed_bounds = self._packed_bounds_tensors(
+                [num_tokens // num_reqs] * num_reqs, num_tokens, device
+            )
 
         for _, kv_cache_group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
             spec = kv_cache_group_spec.kv_cache_spec
@@ -5878,6 +5918,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             }
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
+            if packed_bounds is not None and not kv_segment_size:
+                (
+                    attn_metadata_i["packed_bound_min"],
+                    attn_metadata_i["packed_bound_max"],
+                ) = packed_bounds
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
