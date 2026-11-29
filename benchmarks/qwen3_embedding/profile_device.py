@@ -10,6 +10,8 @@ then move the files the runtime wrote into ``<profile-dir>/len<N>/``.
 requests, so the queue stays full and most profiled steps hold B prompts (the
 first step only gets what has arrived). ``capture.json`` records the prompt
 count, so per-prompt device time is (device time of all graphs) / prompts.
+At most ``MAX_STEPS`` steps are profiled per length: on Trn2 a capture of 16-32
+2048-token steps lost instruction traces and undercounted device time.
 
     PROFILE=1 TAG=main ./serve.sh &
     python profile_device.py --profile-dir profiles/main --lengths 32 512 2048
@@ -28,6 +30,15 @@ from pathlib import Path
 import requests
 
 from workloads import MODEL, PROMPT_LENGTHS, bucket_for, make_token_prompts
+
+
+MAX_STEPS = 8
+
+
+def prompts_to_profile(length: int, batch: int, max_tokens: int = 2048) -> int:
+    """4 x batch prompts, but no more than MAX_STEPS full steps' worth."""
+    per_step = max(1, min(batch, max_tokens // length))
+    return min(4 * max(1, batch), MAX_STEPS * per_step)
 
 
 def _post(base: str, path: str, **kw) -> requests.Response:
@@ -96,14 +107,16 @@ def main() -> None:
     p.add_argument("--model", default=MODEL)
     p.add_argument("--profile-dir", required=True, help="same as the server's PROFILE_DIR")
     p.add_argument("--lengths", type=int, nargs="+", default=PROMPT_LENGTHS)
-    p.add_argument("--requests", type=int, default=0, help="prompts profiled (0 = 4 x batch)")
+    p.add_argument("--requests", type=int, default=0,
+                   help="prompts profiled (0 = 4 x batch, capped at %d steps)" % MAX_STEPS)
+    p.add_argument("--max-tokens", type=int, default=2048, help="token budget per step")
     p.add_argument("--batch", type=int, default=1, help="prompts packed per step (server setting)")
     p.add_argument("--warmup", type=int, default=4)
     a = p.parse_args()
-    n = a.requests or 4 * max(1, a.batch)
 
     root = Path(a.profile_dir)
     for length in a.lengths:
+        n = a.requests or prompts_to_profile(length, a.batch, a.max_tokens)
         info = capture(a.base_url, a.model, root, length, n, a.warmup, a.batch)
         mean = sum(info["latency_ms"]) / len(info["latency_ms"])
         print(f"len={length:5d} batch={a.batch} n={n}  {mean:7.1f} ms/request"
