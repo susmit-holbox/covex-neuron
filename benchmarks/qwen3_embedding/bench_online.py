@@ -81,13 +81,17 @@ async def run_point(
         nonlocal errors
         async with sem:
             t0 = time.perf_counter()
-            async with session.post(
-                f"{base}/v1/embeddings", json={"model": model, "input": [tokens]}
-            ) as r:
-                body = await r.json()
-                if r.status != 200 or not body.get("data"):
-                    errors += 1
-                    return
+            try:
+                async with session.post(
+                    f"{base}/v1/embeddings", json={"model": model, "input": [tokens]}
+                ) as r:
+                    body = await r.json()
+                    if r.status != 200 or not body.get("data"):
+                        errors += 1
+                        return
+            except aiohttp.ClientConnectionError:
+                errors += 1  # counted, so one dropped connection can't end the sweep
+                return
             latencies.append(time.perf_counter() - t0)
 
     before = await _metrics(session, base)
@@ -123,7 +127,9 @@ async def run_point(
 
 async def sweep(args) -> list[dict]:
     timeout = aiohttp.ClientTimeout(total=args.timeout)
-    conn = aiohttp.TCPConnector(limit=max(args.concurrency) + 4)
+    # Close idle connections before the server's 5 s keep-alive does, so a
+    # request is never sent on a socket the server is closing.
+    conn = aiohttp.TCPConnector(limit=max(args.concurrency) + 4, keepalive_timeout=2)
     rows = []
     async with aiohttp.ClientSession(timeout=timeout, connector=conn) as s:
         for length in args.lengths:
