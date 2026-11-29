@@ -22,6 +22,7 @@ EXTRA_NEURON_CONFIG=${EXTRA_NEURON_CONFIG:-}
 
 export NEURON_LOGICAL_NC_CONFIG=$LNC
 export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$HOME/.cache/vllm-exp/$TAG}
+export NEURON_SKIP_EFA_AFFINITY=${NEURON_SKIP_EFA_AFFINITY:-1}
 
 # Buckets up to MAX_TOKENS; the largest must equal --max-num-batched-tokens.
 BUCKETS=$(python3 -c "print([b for b in [128,256,512,1024,2048,4096] if b <= $MAX_TOKENS])")

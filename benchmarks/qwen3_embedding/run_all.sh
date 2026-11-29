@@ -12,6 +12,7 @@ export TAG=${TAG:-main} TP=${TP:-8} LNC=${LNC:-1} MAX_TOKENS=${MAX_TOKENS:-2048}
 export NEURON_LOGICAL_NC_CONFIG=$LNC
 export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-$HOME/.cache/vllm-exp/$TAG}
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0   # DLAMI ships torch-neuronx; see setup guide
+export NEURON_SKIP_EFA_AFFINITY=${NEURON_SKIP_EFA_AFFINITY:-1}  # single-instance runs need no EFA
 mkdir -p results logs
 
 wait_ready() {
