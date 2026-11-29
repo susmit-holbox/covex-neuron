@@ -12,6 +12,9 @@ Nothing here changes `vllm_neuron/`; the scripts only drive a stock server or
 | Device profile per shape | `profile_device.py` | yes |
 | Tables and charts | `summarize.py` | no |
 | All of the above | `run_all.sh` | yes |
+| Packed vs one-at-a-time embeddings | `check_embeddings.py` | no (reads saved vectors) |
+| TPS matrix across runs | `compare.py` | no |
+| Variants x chips x prompts per step | `run_matrix.sh` | yes |
 
 Every result file embeds `env_info.py` output (git commit, SDK versions,
 instance type), so only compare runs whose environments match.
@@ -36,6 +39,22 @@ TAG=main TP=8 LNC=2 ./run_all.sh     # 2 chips (16 cores) at LNC=2; Qwen3 kernel
 
 Outputs land in `results/` (JSON, `report.md`, PNGs), `profiles/<tag>/len<N>/`
 (`.ntff` for Neuron Explorer) and `logs/`.
+
+### Packing A/B matrix
+
+`run_matrix.sh` switches the installed fork between code variants with
+`git checkout`, so run it from a copy of this folder:
+
+```bash
+cp -r benchmarks/qwen3_embedding ~/bench && cd ~/bench
+REPO=~/vllm-neuron REFS="main=<ref> susmit=<ref> fix=<ref>" ./run_matrix.sh
+```
+
+Tags read `<variant>-tp<TP>-b<prompts per step>`; chips = TP x LNC / 8. Every
+packed run is checked against `main-tp<TP>-b1` with `check_embeddings.py`
+(cosine >= 0.999 per prompt). `compare.py` then writes `results/matrix.md`:
+TPS end to end, per chip, chip-only (device busy time from the profile) and
+speedup vs main on the same chips.
 
 ## Settings that matter
 
