@@ -55,6 +55,9 @@ if TYPE_CHECKING:
     # Bound the vLLM shm_broadcast reader spin. On by default, because an unbounded
     # spin holds one core per reader. Set it to 0 to keep upstream's timing.
     VLLM_NEURON_SHM_READER_SPIN_PATCH: bool = True
+    # With the spin patch on, flush the shm_broadcast notify socket before each
+    # wake-up, so a wake-up sent soon after the previous one is not dropped.
+    VLLM_NEURON_SHM_NOTIFY_FLUSH: bool = False
     # sys.setswitchinterval for a worker process. 0 keeps CPython's default.
     VLLM_NEURON_GIL_SWITCH_INTERVAL_S: float = 0.0
     # Offset added to the MPExecutor collective and root-comm base ports.
@@ -394,6 +397,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the server down before it serves.
     "VLLM_NEURON_SHM_READER_SPIN_PATCH": lambda: optional_perf_bool(
         "VLLM_NEURON_SHM_READER_SPIN_PATCH", True
+    ),
+    # Flush the shm_broadcast notify socket before each wake-up. Only acts with the spin patch
+    # on, because only then does a reader sleep and depend on the wake-up. The socket keeps one
+    # wake-up in flight (SNDHWM=1), and libzmq frees that slot through a command that a send
+    # processes at most about once per millisecond, so a second wake-up inside that window is
+    # dropped silently and the reader sleeps out the full poll bound. The pooling path replies
+    # twice per step 0.6 ms apart and paid 5 ms per step for it (Qwen3-Embedding-8B, Trn2,
+    # 30 Nov 2026: 5.13 ms p50 between steps vs 0.58 with one reply). Opt-in until measured.
+    "VLLM_NEURON_SHM_NOTIFY_FLUSH": lambda: optional_perf_bool(
+        "VLLM_NEURON_SHM_NOTIFY_FLUSH", False
     ),
     # sys.setswitchinterval for a worker process, in seconds. 0 keeps CPython's own default.
     # Opt-in, like the two knobs above: the setting is global to the interpreter, so it changes
