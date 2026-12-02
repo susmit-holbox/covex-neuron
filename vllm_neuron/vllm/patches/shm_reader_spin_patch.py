@@ -23,9 +23,21 @@ because its only reader loads it as a module global at call time, so upstream ke
 own ``min`` against the caller's deadline. A vLLM without the constant returns ``None`` from
 ``timeout_ms`` and cannot be bounded at all, so there this module declines entirely rather than
 shorten the spin window and leave a dropped notification able to hang a reader for good.
+
+A short spin window also makes drops common, not rare. The writer's socket keeps one
+notification in flight (``SNDHWM=1``), and libzmq frees that slot through a command that a send
+only processes about once per millisecond (3M TSC ticks). A second notification inside that
+window is dropped silently, and a reader already past its spin then sleeps the whole bound. The
+pooling path replies twice per step, 0.6 ms apart, so it paid the 5 ms bound on every step.
+``VLLM_NEURON_SHM_NOTIFY_FLUSH=1`` makes the writer process its pending commands
+(``getsockopt(EVENTS)``) before each notification. A notification can then only be dropped
+while the previous one has not left the writer yet, and that one still wakes the reader after
+the new flag is set.
 """
 
+import functools
 import logging
+from collections.abc import Callable
 
 from vllm_neuron import envs as neuron_envs
 
@@ -49,6 +61,23 @@ _UPSTREAM_RECHECK_ATTR = "SHM_READER_RECHECK_INTERVAL_MS"
 _EXPECTED_UPSTREAM_BUSY_LOOP_S = 1
 
 _applied = False
+
+
+def _flush_before_notify(notify: Callable[[object], None]) -> Callable[[object], None]:
+    """Wrap ``SpinCondition.notify`` so the writer frees its in-flight slot before sending.
+
+    ``getsockopt(EVENTS)`` processes the socket's pending commands without libzmq's
+    once-per-millisecond throttle, which applies the peer's "slot free" command, so the
+    notification that follows is queued instead of dropped.
+    """
+    import zmq
+
+    @functools.wraps(notify)
+    def flushed_notify(self) -> None:
+        self.local_notify_socket.getsockopt(zmq.EVENTS)
+        notify(self)
+
+    return flushed_notify
 
 
 def apply_shm_reader_spin_patch() -> None:
@@ -130,13 +159,18 @@ def apply_shm_reader_spin_patch() -> None:
     spin_condition_cls.__init__.__defaults__ = (READER_BUSY_LOOP_S,)
     setattr(shm_broadcast, _UPSTREAM_RECHECK_ATTR, READER_POLL_BOUND_MS)
 
+    flush = neuron_envs.VLLM_NEURON_SHM_NOTIFY_FLUSH
+    if flush:
+        spin_condition_cls.notify = _flush_before_notify(spin_condition_cls.notify)
+
     _applied = True
     logger.info(
         "Neuron: shm_broadcast reader busy_loop_s %s -> %s (an idle reader now blocks "
-        "instead of holding a core), and %s %s -> %s ms.",
+        "instead of holding a core), and %s %s -> %s ms. Notify flush: %s.",
         _EXPECTED_UPSTREAM_BUSY_LOOP_S,
         READER_BUSY_LOOP_S,
         _UPSTREAM_RECHECK_ATTR,
         previous_recheck,
         READER_POLL_BOUND_MS,
+        "on" if flush else "off (VLLM_NEURON_SHM_NOTIFY_FLUSH=1 turns it on)",
     )
